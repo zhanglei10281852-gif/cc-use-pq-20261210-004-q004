@@ -75,6 +75,22 @@ const definitions = [
     write: (bytes, event) => bytes.writeUInt32LE(event.tripSequence, 0),
     validate: ({ tripSequence }) => tripSequence > 0,
   },
+  {
+    // Header tick is the address-clock reading at the moment the two clocks
+    // were observed together. Protection tick is the other reading.
+    tag: 6,
+    kind: 'witness',
+    size: 12,
+    read: (bytes) => ({
+      protectionTick: bytes.readBigUInt64LE(0),
+      radiusTicks: bytes.readUInt32LE(8),
+    }),
+    write: (bytes, event) => {
+      bytes.writeBigUInt64LE(event.protectionTick, 0);
+      bytes.writeUInt32LE(event.radiusTicks, 8);
+    },
+    validate: ({ radiusTicks }) => Number.isSafeInteger(radiusTicks),
+  },
 ];
 
 const byTag = new Map(definitions.map((definition) => [definition.tag, definition]));

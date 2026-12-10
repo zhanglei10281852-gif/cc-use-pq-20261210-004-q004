@@ -95,6 +95,12 @@ export function jsonBytes(bytes, context) {
 }
 
 export function parseManifest(value) {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) {
+    throw new Error('采集声明必须为对象');
+  }
+  if (value.schema === 2) {
+    return parseDualManifest(value);
+  }
   fields(value, ['schema', 'caseId', 'station', 'session', 'capture', 'images', 'policy'], '采集声明');
   if (value.schema !== 1) {
     throw new Error('不支持的采集声明版本');
@@ -106,23 +112,58 @@ export function parseManifest(value) {
   integer(session.pid, 1, 0xffffffff, '运行进程号');
   identifier(session.boot, '启动批次');
   integer(session.tickHz, 1, 1_000_000_000, '时钟频率');
+  parseCapture(capture);
+  parsePolicy(policy);
+  parseImages(images, reservedNames(capture));
+  return value;
+}
+
+// Dual-clock declaration: protection signals and runtime-address records are
+// stamped by two independent clocks. Alignment witnesses tie the two clocks
+// together and are only trustworthy for `horizonTicks` after each reading.
+function parseDualManifest(value) {
+  fields(value, ['schema', 'caseId', 'station', 'session', 'capture', 'images', 'policy',
+    'clocks', 'alignment'], '双时钟采集声明');
+  identifier(value.caseId, '案件');
+  identifier(value.station, '站点');
+  const { session, capture, images, policy, clocks, alignment } = value;
+  fields(session, ['pid', 'boot'], '运行会话');
+  integer(session.pid, 1, 0xffffffff, '运行进程号');
+  identifier(session.boot, '启动批次');
+  fields(clocks, ['address', 'protection'], '时钟声明');
+  for (const [name, clock] of Object.entries(clocks)) {
+    fields(clock, ['tickHz'], `${name} 时钟`);
+    integer(clock.tickHz, 1, 1_000_000_000, `${name} 时钟频率`);
+  }
+  fields(alignment, ['horizonTicks'], '对齐规则');
+  integer(alignment.horizonTicks, 1, 0xffffffff, '对齐见证有效期');
+  parseCapture(capture);
+  parsePolicy(policy);
+  parseImages(images, reservedNames(capture));
+  return value;
+}
+
+function parseCapture(capture) {
   fields(capture, ['file', 'sha256', 'first', 'last'], '文件声明');
   filename(capture.file, '运行轨迹');
   matchingText(capture.sha256, SHA256, '采集摘要');
   integer(capture.first, 1, 0xffffffff, '采集起序');
   integer(capture.last, capture.first, 0xffffffff, '采集终序');
+}
+
+function parsePolicy(policy) {
   fields(policy, ['lookbackTicks', 'recoveryTicks', 'minSamples'], '保护规则');
   integer(policy.lookbackTicks, 1, 0xffffffff, '取证前窗');
   integer(policy.recoveryTicks, 1, 0xffffffff, '恢复时限');
   integer(policy.minSamples, 1, 16, '最低证据数');
+}
+
+function parseImages(images, reserved) {
   if (!Array.isArray(images) || images.length > 32) {
     throw new Error('映像声明最多允许 32 项');
   }
   const slots = new Set();
-  const files = new Set(['manifest.json', capture.file.toLowerCase()]);
-  if (files.size !== 2) {
-    throw new Error('采集文件与声明文件不能同名');
-  }
+  const files = new Set(reserved);
   for (const image of images) {
     fields(image, ['slot', 'name', 'file', 'sha256', 'buildId'], '映像声明');
     integer(image.slot, 1, 0xffff, '映像槽');
@@ -137,7 +178,15 @@ export function parseManifest(value) {
     slots.add(image.slot);
     files.add(key);
   }
-  return value;
+  return images;
+}
+
+function reservedNames(capture) {
+  const names = new Set(['manifest.json', capture.file.toLowerCase()]);
+  if (names.size !== 2) {
+    throw new Error('采集文件与声明文件不能同名');
+  }
+  return names;
 }
 
 export async function readManifest(path) {

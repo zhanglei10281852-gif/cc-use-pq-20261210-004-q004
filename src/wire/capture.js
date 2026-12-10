@@ -5,6 +5,22 @@ import { FrameReader } from './frame.js';
 export const MAX_CAPTURE_BYTES = 64 * 1024 * 1024;
 export const MAX_FRAMES = 400_000;
 
+// In a dual-clock capture the controller reports protection signals and the
+// image mappings it owns on the protection clock, while the independent
+// sampler contributes instruction-address samples on its own clock. Alignment
+// witnesses are taken by the sampler, so their header tick is address time.
+// The two clocks advance independently: monotonicity is checked per clock and
+// every gap records the clock domain on either side. Sequence numbers still
+// describe one arrival stream.
+const DOMAINS = Object.freeze({
+  map: 'protection',
+  unmap: 'protection',
+  trip: 'protection',
+  recovery: 'protection',
+  sample: 'address',
+  witness: 'address',
+});
+
 class Coverage {
   #previous;
   #expected;
@@ -14,24 +30,36 @@ class Coverage {
   #intervals = 0;
   #declaration;
   #pid;
+  #dual;
+  #lastTick = new Map();
 
-  constructor(declaration, pid) {
+  constructor(declaration, pid, dual = false) {
     this.#declaration = declaration;
     this.#expected = declaration.first;
     this.#pid = pid;
+    this.#dual = dual;
   }
 
-  #gap(last, nextTick) {
+  #domain(kind) {
+    return this.#dual ? DOMAINS[kind] : 'single';
+  }
+
+  #gap(last, nextTick, nextDomain) {
     const first = this.#expected;
     this.#missing += last - first + 1;
     this.#intervals++;
-    return {
+    const gap = {
       kind: 'gap',
       first,
       last,
       before: this.#previous?.tick ?? null,
       after: nextTick,
     };
+    if (this.#dual) {
+      gap.beforeClock = this.#previous ? this.#domain(this.#previous.kind) : null;
+      gap.afterClock = nextDomain;
+    }
+    return gap;
   }
 
   *record(frame) {
@@ -49,14 +77,17 @@ class Coverage {
     if (sequence < this.#expected || sequence > this.#declaration.last) {
       throw new Error(`事件 ${sequence} 超出采集声明或顺序倒退`);
     }
-    if (this.#previous && tick < this.#previous.tick) {
+    const domain = this.#domain(frame.kind);
+    const lastTick = this.#lastTick.get(domain);
+    if (lastTick !== undefined && tick < lastTick) {
       throw new Error(`采集时钟回退，事件 ${sequence}`);
     }
     if (sequence > this.#expected) {
-      yield this.#gap(sequence - 1, tick);
+      yield this.#gap(sequence - 1, tick, domain);
     }
     this.#expected = sequence + 1;
     this.#previous = frame;
+    this.#lastTick.set(domain, tick);
     this.#count++;
     const { raw, ...event } = frame;
     yield event;
@@ -64,7 +95,7 @@ class Coverage {
 
   end() {
     return this.#expected <= this.#declaration.last
-      ? this.#gap(this.#declaration.last, null)
+      ? this.#gap(this.#declaration.last, null, null)
       : null;
   }
 
@@ -80,10 +111,10 @@ class Coverage {
   }
 }
 
-export async function readCapture(path, declaration, pid, onEvent) {
+export async function readCapture(path, declaration, pid, onEvent, options = {}) {
   const hash = createHash('sha256');
   const reader = new FrameReader();
-  const coverage = new Coverage(declaration, pid);
+  const coverage = new Coverage(declaration, pid, options.dual === true);
   let bytes = 0;
   let frames = 0;
   const stream = createReadStream(path, {

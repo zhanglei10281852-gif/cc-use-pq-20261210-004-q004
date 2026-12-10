@@ -39,11 +39,12 @@ export function nativeEvents(executable) {
   });
 }
 
-export async function buildController(directory) {
+export async function buildController(directory, options = {}) {
   await mkdir(directory, { recursive: true });
-  const executable = join(directory, 'controller.elf');
+  const executable = join(directory, options.name ?? 'controller.elf');
   execFileSync('/usr/bin/gcc-12', ['-std=c11', '-Wall', '-Wextra', '-Werror', '-O0',
-    '-fPIE', '-pie', '-Wl,--build-id=sha1', source, '-o', executable], { timeout: 10000 });
+    '-fPIE', '-pie', `-Wl,--build-id=${options.buildIdHex ?? 'sha1'}`, source, '-o', executable],
+  { timeout: 10000 });
   const notes = execFileSync('/usr/bin/readelf', ['-n', executable], { encoding: 'utf8', timeout: 5000 });
   const buildId = /Build ID: ([a-f0-9]+)/.exec(notes)?.[1];
   if (!buildId) {
@@ -77,6 +78,50 @@ export async function writeBundle(directory, controller, events, overrides = {})
     policy: { lookbackTicks: 20, recoveryTicks: 30, minSamples: 2 },
   };
   await writeFile(join(directory, 'controller.elf'), image);
+  await writeFile(join(directory, 'capture.bin'), trace);
+  await writeFile(join(directory, 'manifest.json'), JSON.stringify(manifest, null, 2) + '\n');
+  return manifest;
+}
+
+// Dual-clock bundle: the controller's own mapping and protection records stay
+// on the controller clock, while the independent sampler contributes address
+// samples and alignment witnesses on its own clock. Callers supply the raw
+// event stream so each scenario can place samples and witnesses deliberately.
+export async function writeDualBundle(directory, controller, events, overrides = {}) {
+  await mkdir(directory, { recursive: true });
+  const image = await readFile(controller.executable);
+  const trace = Buffer.concat(events.map(encodeFrame));
+  const alignment = {
+    horizonTicks: overrides.horizonTicks ?? 1000,
+  };
+  const manifest = {
+    schema: 2,
+    caseId: overrides.caseId ?? 'station-dual',
+    station: 'pilot-charger',
+    session: { pid: events[0]?.pid ?? 1, boot: 'power-cycle-01' },
+    clocks: {
+      address: { tickHz: overrides.addressHz ?? 1000 },
+      protection: { tickHz: overrides.protectionHz ?? 1000 },
+    },
+    alignment,
+    capture: {
+      file: 'capture.bin',
+      sha256: digest(trace),
+      first: overrides.first ?? 1,
+      last: overrides.last ?? events.at(-1)?.sequence ?? 1,
+    },
+    images: overrides.images ?? [{
+      slot: 1,
+      name: 'controller',
+      file: 'controller.elf',
+      sha256: digest(image),
+      buildId: controller.buildId,
+    }],
+    policy: overrides.policy ?? { lookbackTicks: 20, recoveryTicks: 30, minSamples: 2 },
+  };
+  if (!overrides.images) {
+    await writeFile(join(directory, 'controller.elf'), image);
+  }
   await writeFile(join(directory, 'capture.bin'), trace);
   await writeFile(join(directory, 'manifest.json'), JSON.stringify(manifest, null, 2) + '\n');
   return manifest;
